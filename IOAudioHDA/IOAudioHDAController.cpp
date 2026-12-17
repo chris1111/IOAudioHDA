@@ -210,6 +210,8 @@ bool IOAudioHDAController::startHardware() {
         setState("reset-failed");
         return false;
     }
+    initialCodecMask = codecMask;
+    liveCodecMask = codecMask;
 
     OSNumber *mask = OSNumber::withNumber(codecMask, 16);
     if (mask) {
@@ -426,6 +428,7 @@ bool IOAudioHDAController::createAudioDevices() {
     disableUnusedPins();
     startJackDetection();
     startDisplayWatch();
+    sleepWakeNotifier = registerSleepWakeInterest(sleepWakeHandler, this, nullptr);
 
     setState(inputEngine ? "engine-active-in-out" : "engine-active");
     LOG("audio engines active (%s)", inputEngine ? "output + input" : "output");
@@ -434,6 +437,10 @@ bool IOAudioHDAController::createAudioDevices() {
 
 void IOAudioHDAController::stop(IOService *provider) {
     LOG("stopping");
+    if (sleepWakeNotifier) {
+        sleepWakeNotifier->remove();
+        sleepWakeNotifier = nullptr;
+    }
     if (familyTimer) {
         familyTimer->cancelTimeout();
         if (getWorkLoop()) getWorkLoop()->removeEventSource(familyTimer);
@@ -483,7 +490,7 @@ void IOAudioHDAController::setState(const char *state) {
 
 // MARK: - Controller
 
-bool IOAudioHDAController::resetController(uint16_t *codecMask) {
+bool IOAudioHDAController::resetController(uint16_t *codecMask, uint16_t expectedMask) {
     // Firmware may leave the CORB/RIRB engines running. The Immediate
     // Command interface only works while they are stopped.
     write8(hda::kRegCORBCTL, read8(hda::kRegCORBCTL) & ~hda::kCORBCTLRun);
@@ -517,10 +524,14 @@ bool IOAudioHDAController::resetController(uint16_t *codecMask) {
     }
 
     // Codecs request a status change within 521 us after reset.
+    // Wait until all expected codecs appear (or 3 ms at boot) rather than exiting on the first bit.
     uint16_t mask = 0;
-    for (int attempt = 0; attempt < 20 && !mask; attempt++) {
+    for (int attempt = 0; attempt < 20; attempt++) {
         IOSleep(1);
         mask = read16(hda::kRegSTATESTS) & hda::kSTATESTSMask;
+        if (expectedMask ? ((mask & expectedMask) == expectedMask) : (mask != 0 && attempt >= 2)) {
+            break;
+        }
     }
 
     LOG("reset done, STATESTS=0x%04x", mask);
@@ -530,6 +541,8 @@ bool IOAudioHDAController::resetController(uint16_t *codecMask) {
 
 bool IOAudioHDAController::sendCommand(uint32_t command, uint32_t *response) {
     if (!registers || !verbLock) return false;
+    uint32_t codecAddr = (command >> 28) & 0xFu;
+    if (!(liveCodecMask & (1u << codecAddr))) return false;
 
     bool ok = false;
     IOLockLock(verbLock);
@@ -626,6 +639,11 @@ OSDictionary *IOAudioHDAController::probeCodec(uint32_t address) {
                 codec->vendorID = vendorID;
                 codec->subsystemID = subsystem;
                 codecs[numCodecs++] = codec;
+
+                if ((vendorID >> 16) == 0x8086) {
+                    sendVerb(address, fg, hda::kVerbSetPowerState, 0, nullptr);
+                    IOSleep(10);
+                }
 
                 OSArray *widgets = probeWidgets(codec);
                 if (widgets) {
@@ -1023,17 +1041,15 @@ void IOAudioHDAController::startConverters(bool input, int group, uint8_t stream
     if (splitOutputs) {
         // This device takes its DAC (possibly shared): attach it to our stream, then only its pin plays.
         if (!outputPathValid[group]) return;
-        if (outputKind[group] == hda::kKindHDMI) prepareHDMIStream(group);
-        sendVerb(outputPaths[group].codec, outputPaths[group].dac, hda::kVerbSetStreamChannel, payload, nullptr);
-        if (group == mirrorGroup) {   // the other HDMI pins take the same stream
-            for (int k = 0; k < numMirrors; k++) {
-                sendVerb(mirrorPaths[k].codec, mirrorPaths[k].dac, hda::kVerbSetStreamChannel, payload, nullptr);
-            }
+        if (outputKind[group] == hda::kKindHDMI) {
+            prepareHDMIStream(group, streamTag);
+        } else {
+            sendVerb(outputPaths[group].codec, outputPaths[group].dac, hda::kVerbSetStreamChannel, payload, nullptr);
         }
         for (int h = 0; h < hda::kMaxOutputs; h++) {
             if (outputPathValid[h] && sameDAC(h, group)) dacUser[h] = group;
         }
-        applySplitRoute();
+        if (outputKind[group] != hda::kKindHDMI) applySplitRoute();
         return;
     }
     uint32_t done[hda::kMaxOutputs] = {};
@@ -1591,6 +1607,39 @@ void IOAudioHDAController::pollJacks() {
 
 // MARK: - Sleep and wake
 
+IOReturn IOAudioHDAController::sleepWakeHandler(void *target, void * /*refCon*/, UInt32 messageType,
+                                                IOService * /*provider*/, void * /*messageArgument*/,
+                                                vm_size_t /*argSize*/) {
+    auto *self = static_cast<IOAudioHDAController *>(target);
+    if (!self) return kIOReturnSuccess;
+    if (messageType == kIOMessageSystemWillSleep || messageType == kIOMessageSystemHasPoweredOn) {
+        if (IOWorkLoop *wl = self->getWorkLoop()) {
+            wl->runAction(sleepWakeAction, self, reinterpret_cast<void *>(static_cast<uintptr_t>(messageType)));
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn IOAudioHDAController::sleepWakeAction(OSObject *owner, void *arg0, void *, void *, void *) {
+    auto *self = OSDynamicCast(IOAudioHDAController, owner);
+    if (!self) return kIOReturnSuccess;
+    UInt32 messageType = static_cast<UInt32>(reinterpret_cast<uintptr_t>(arg0));
+    if (messageType == kIOMessageSystemWillSleep) {
+        self->wakeRestorePending = true;
+        self->wakeRetryNeeded = false;
+        if (self->jackTimer) self->jackTimer->cancelTimeout();
+        if (self->displayTimer) self->displayTimer->cancelTimeout();
+        LOG("system will sleep: paused timers");
+    } else if (messageType == kIOMessageSystemHasPoweredOn) {
+        if (self->wakeRestorePending || self->wakeRetryNeeded) {
+            self->wakeRestorePending = false;
+            self->wakeRetryNeeded = false;
+            self->restoreAfterWake();
+        }
+    }
+    return kIOReturnSuccess;
+}
+
 IOReturn IOAudioHDAController::performPowerStateChange(IOAudioDevicePowerState oldPowerState,
                                                        IOAudioDevicePowerState newPowerState,
                                                        UInt32 *microsecondsUntilComplete) {
@@ -1598,6 +1647,7 @@ IOReturn IOAudioHDAController::performPowerStateChange(IOAudioDevicePowerState o
 
     if (newPowerState == kIOAudioDeviceSleep) {
         // The engines are already paused by IOAudioFamily; stop polling a controller about to lose power.
+        wakeRestorePending = true;
         if (jackTimer) jackTimer->cancelTimeout();
         if (displayTimer) displayTimer->cancelTimeout();
         quietOutputs();
@@ -1605,7 +1655,10 @@ IOReturn IOAudioHDAController::performPowerStateChange(IOAudioDevicePowerState o
     } else if (oldPowerState == kIOAudioDeviceSleep) {
         // Power was cut: the controller and the codec forgot everything. Rebuild it before
         // IOAudioFamily resumes the engines.
-        restoreAfterWake();
+        if (wakeRestorePending) {
+            wakeRestorePending = false;
+            restoreAfterWake();
+        }
     }
     return result;
 }
@@ -1642,22 +1695,121 @@ void IOAudioHDAController::quietOutputs() {
     LOG("outputs muted and turned off before power down");
 }
 
+// On Intel graphics, pulsing HSW_AUD_CHICKENBIT (0x65F10 bit 15, matching Linux i915's
+// intel_audio_codec_wake_override) before the HDA link reset lets the display codec answer
+// STATESTS after sleep. On Gen12/13 (Tiger Lake to Raptor Lake), AUDIO_PIN_BUF_CTL (0x48414
+// bit 31) is also ensured enabled.
+IOMemoryMap *IOAudioHDAController::beginIntelDisplayAudioWake(uint32_t *savedChicken) {
+    if (savedChicken) *savedChicken = 0xFFFFFFFFu;
+    bool hasIntelDisplayCodec = false;
+    for (uint32_t c = 0; c < numCodecs; c++) {
+        if ((codecs[c]->vendorID >> 16) == 0x8086) {
+            hasIntelDisplayCodec = true;
+            break;
+        }
+    }
+    if (!hasIntelDisplayCodec) return nullptr;
+
+    IOPCIDevice *gpu = findIntelGraphics();
+    if (!gpu) return nullptr;
+    if (!(gpu->configRead16(kIOPCIConfigCommand) & kIOPCICommandMemorySpace)) {
+        gpu->release();
+        return nullptr;
+    }
+    uint16_t family = static_cast<uint16_t>(gpu->configRead16(kIOPCIConfigDeviceID) >> 8);
+    IOMemoryMap *map = gpu->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    gpu->release();
+    if (!map) return nullptr;
+    if (map->getLength() < 0x100000 || !map->getVirtualAddress()) {
+        map->release();
+        return nullptr;
+    }
+
+    auto *base = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    if (family == 0x9A || family == 0x4C || family == 0x46 || family == 0xA7) {
+        auto *pinbuf = reinterpret_cast<volatile uint32_t *>(base + 0x48414);
+        uint32_t pb = *pinbuf;
+        if (pb != 0xFFFFFFFFu && !(pb & 0x80000000u)) {
+            *pinbuf = pb | 0x80000000u;
+        }
+    }
+    auto *chicken = reinterpret_cast<volatile uint32_t *>(base + 0x65F10);
+    uint32_t orig = *chicken;
+    if (orig == 0xFFFFFFFFu) {
+        map->release();
+        return nullptr;
+    }
+    if (savedChicken) *savedChicken = orig;
+    *chicken = orig & ~(1u << 15);
+    IODelay(1000);
+    *chicken = orig | (1u << 15);
+    IODelay(1000);
+    return map;
+}
+
+void IOAudioHDAController::endIntelDisplayAudioWake(IOMemoryMap *gfxMap, uint32_t savedChicken) {
+    if (!gfxMap) return;
+    if (gfxMap->getVirtualAddress() && savedChicken != 0xFFFFFFFFu) {
+        auto *chicken = reinterpret_cast<volatile uint32_t *>(
+            reinterpret_cast<volatile uint8_t *>(gfxMap->getVirtualAddress()) + 0x65F10);
+        uint32_t cur = *chicken;
+        if (cur != 0xFFFFFFFFu) {
+            *chicken = (cur & ~(1u << 15)) | (savedChicken & (1u << 15));
+        }
+    }
+    gfxMap->release();
+}
+
 void IOAudioHDAController::restoreAfterWake() {
     if (!registers || !engine) return;
     LOG("waking up: restoring controller and codec");
 
     pciDevice->setMemoryEnable(true);
     pciDevice->setBusMasterEnable(true);
-    if (pciVendor == 0x8086) applyIntelSettings();
+
+    // Intel HDA (SKL/TGL/ADL): clear D0i3 and MISCBDCGE (CGCTL bit 6) before CRST reset
+    // and codec verb setup; leaving MISCBDCGE=1 during reset stalls IC/IR codec responses.
+    uint32_t savedCgctl = 0;
+    bool clearedMiscBdcge = false;
+    if (pciVendor == 0x8086) {
+        uint8_t d0i3 = read8(0x104A);
+        if (d0i3 & 0x04) {
+            write8(0x104A, d0i3 & ~0x04);
+            IODelay(100);
+        }
+        savedCgctl = pciDevice->configRead32(0x48);
+        if (savedCgctl & 0x40u) {
+            pciDevice->configWrite32(0x48, savedCgctl & ~0x40u);
+            clearedMiscBdcge = true;
+            IODelay(100);
+        }
+        applyIntelSettings();
+    }
+
+    uint32_t savedChicken = 0xFFFFFFFFu;
+    IOMemoryMap *gfxMap = (pciVendor == 0x8086) ? beginIntelDisplayAudioWake(&savedChicken) : nullptr;
 
     uint16_t codecMask = 0;
-    if (!resetController(&codecMask) || !codecMask) {
+    bool resetOk = resetController(&codecMask, initialCodecMask);
+    endIntelDisplayAudioWake(gfxMap, savedChicken);
+
+    if (!resetOk || !codecMask) {
+        if (clearedMiscBdcge) pciDevice->configWrite32(0x48, savedCgctl);
         LOG("wake: controller reset failed (STATESTS=0x%04x)", codecMask);
         setState("wake-reset-failed");
         return;
     }
 
+    // Only talk to codecs that actually answered STATESTS; sending an immediate verb to an
+    // unpowered codec permanently wedges ICIS.ICB=1 and kills every subsequent codec verb.
+    liveCodecMask = codecMask;
+
     // Same codec setup as at start; the widget graph and paths found at start are reused.
+    for (uint32_t c = 0; c < numCodecs; c++) {
+        if (codecMask & (1u << codecs[c]->address)) {
+            enableIntelHDMICodec(codecs[c]->address, codecs[c]->vendorID);
+        }
+    }
     setupOutputs(hda::kFormat48k16Stereo);
     for (int i = 0; i < hda::kMaxOutputs; i++) dacUser[i] = -1;   // the engines re-attach when they resume
     if (splitOutputs) applySplitRoute();
@@ -1686,8 +1838,24 @@ void IOAudioHDAController::restoreAfterWake() {
         displayTimer->setTimeoutMS(1000);
     }
 
+    // If any engine stayed running across Deep Idle (S0i3), re-arm its stream descriptor and converters.
+    if (splitOutputs) {
+        for (int i = 0; i < hda::kMaxOutputs; i++) {
+            if (groupEngine[i] && groupEngine[i]->isRunning()) groupEngine[i]->performAudioEngineStart();
+        }
+    } else if (engine && engine->isRunning()) {
+        engine->performAudioEngineStart();
+    }
+    if (inputEngine && inputEngine->isRunning()) inputEngine->performAudioEngineStart();
+
+    if (clearedMiscBdcge) pciDevice->configWrite32(0x48, savedCgctl);
+
+    // If an expected codec (e.g. Intel HDMI codec 2) wasn't ready yet during early wake,
+    // allow a single retry once kIOMessageSystemHasPoweredOn arrives.
+    wakeRetryNeeded = ((codecMask & initialCodecMask) != initialCodecMask);
+
     setState(inputEngine ? "engine-active-in-out" : "engine-active");
-    LOG("wake: restored");
+    LOG("wake: restored (STATESTS=0x%04x/%04x)", codecMask, initialCodecMask);
 }
 
 // MARK: - macOS IOAudioFamily graft
