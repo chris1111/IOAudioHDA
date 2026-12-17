@@ -29,6 +29,7 @@ public:
     void notifyDataSource(SInt32 value);  // the controller switched the data source (jack change)
     OSString *getLocalUniqueID() override;
     void restoreLevels();             // re-applies the current volume and mute (after wake)
+    bool isRunning() const { return running; }
 
     bool initHardware(IOService *provider) override;
     void stop(IOService *provider) override;
