@@ -379,7 +379,8 @@ bool IOAudioHDAController::startHardware() {
     pciDevice->setBusMasterEnable(true);
 
     // Configure the codec once: power, routing, pins and EAPD stay on from now on.
-    setupOutputs(hda::kFormat48k16Stereo);
+    chooseSampleFormats();
+    setupOutputs();
 
     // Which output jacks can report a plug, then enable one output only (speakers first).
     for (int i = 0; i < hda::kMaxOutputs; i++) {
@@ -442,7 +443,7 @@ bool IOAudioHDAController::createAudioDevices() {
     // Input streams come first, so the output streams start after at least one input stream.
     if (inputPathValid && outputStream > hda::kRegSDBase) {
         inputStream = hda::kRegSDBase;
-        setupInput(hda::kFormat48k16Stereo);
+        setupInput();
         setupMicJack();
 
         inputEngine = new IOAudioHDAEngine;
@@ -934,6 +935,9 @@ void IOAudioHDAController::addVolumeNode(const hda::OutputPath &path, int group)
             volumeSteps[group]    = steps;
             volumeStepSize[group] = (caps >> 16) & 0x7F;
             volumeOffset[group]   = caps & 0x7F;
+            volumeMuteCapable[group] = (caps & hda::kAmpCapsMute) != 0;
+        } else if (!(caps & hda::kAmpCapsMute)) {
+            volumeMuteCapable[group] = false;   // the device mutes through all its amps, so all must be able to
         }
         volumeNodes[group][numVolumeNodes[group]++] = { path.codec, node, false, 0 };
         if (numVolumeNodes[group] == 1) {
@@ -951,7 +955,70 @@ void IOAudioHDAController::addVolumeNode(const hda::OutputPath &path, int group)
     }
 }
 
-void IOAudioHDAController::setupOutputs(uint16_t format) {
+// MARK: - Sample format
+
+// 24-bit samples when the converter itself says it carries them (its own PCM sizes, or those of
+// its function group), and only on analog converters: HDMI, DisplayPort and S/PDIF stay 16-bit,
+// which every display accepts. Anything unclear is 16-bit, the format that always worked.
+uint16_t IOAudioHDAController::converterFormat(const hda::Codec *codec, const hda::Widget *converter, bool digital) {
+    if (digital || !codec || !converter) return hda::kFormat48k16Stereo;
+    uint32_t node = (converter->caps & hda::kWidgetCapsFormatOverride) ? converter->node : codec->audioGroup;
+    uint32_t sizes = 0;
+    if (!node || !getParameter(codec->address, node, hda::kParamPCMSupport, &sizes)) return hda::kFormat48k16Stereo;
+    return (sizes & hda::kPCMSupport24Bit) ? hda::kFormat48k24Stereo : hda::kFormat48k16Stereo;
+}
+
+// Decided once, before the codec is set up: the stream descriptors and the converters of an
+// engine must carry the same format, so every later question gets this answer again.
+void IOAudioHDAController::chooseSampleFormats() {
+    for (int i = 0; i < hda::kMaxOutputs; i++) {
+        outputFormat[i] = hda::kFormat48k16Stereo;
+        if (!outputPathValid[i]) continue;
+        const hda::Codec *codec = findCodec(outputPaths[i].codec);
+        const hda::Widget *dac = codec ? findWidget(codec, outputPaths[i].dac) : nullptr;
+        bool digital = outputKind[i] == hda::kKindDigital || outputKind[i] == hda::kKindHDMI;
+        outputFormat[i] = converterFormat(codec, dac, digital);
+    }
+    // A converter shared by several outputs (speakers and line out on one DAC) has one format.
+    for (int a = 0; a < hda::kMaxOutputs; a++) {
+        for (int b = a + 1; b < hda::kMaxOutputs; b++) {
+            if (!outputPathValid[a] || !outputPathValid[b] || !sameDAC(a, b)) continue;
+            if (outputFormat[a] != outputFormat[b]) outputFormat[a] = outputFormat[b] = hda::kFormat48k16Stereo;
+        }
+    }
+    inputFormat = hda::kFormat48k16Stereo;
+    if (inputPathValid) {
+        const hda::Codec *codec = findCodec(inputPath.codec);
+        const hda::Widget *adc = codec ? findWidget(codec, inputPath.adc) : nullptr;
+        inputFormat = converterFormat(codec, adc, false);
+    }
+    for (int i = 0; i < hda::kMaxOutputs; i++) {
+        if (outputPathValid[i]) {
+            LOG("output %d (codec %u, DAC 0x%02x): %d-bit samples", i, outputPaths[i].codec, outputPaths[i].dac,
+                outputFormat[i] == hda::kFormat48k24Stereo ? 24 : 16);
+        }
+    }
+    if (inputPathValid) {
+        LOG("input (codec %u, ADC 0x%02x): %d-bit samples", inputPath.codec, inputPath.adc,
+            inputFormat == hda::kFormat48k24Stereo ? 24 : 16);
+    }
+}
+
+// The format of one engine: an input has its own converter; an output device plays through
+// the converters of its outputs (all of them when one device serves every output), so it is
+// 24-bit only when each of those converters is.
+uint16_t IOAudioHDAController::streamFormatFor(bool input, int group) const {
+    if (input) return inputFormat == hda::kFormat48k24Stereo ? hda::kFormat48k24Stereo : hda::kFormat48k16Stereo;
+    bool any = false;
+    for (int i = 0; i < hda::kMaxOutputs; i++) {
+        if (!outputPathValid[i] || groupOf(i) != group) continue;
+        any = true;
+        if (outputFormat[i] != hda::kFormat48k24Stereo) return hda::kFormat48k16Stereo;
+    }
+    return any ? hda::kFormat48k24Stereo : hda::kFormat48k16Stereo;
+}
+
+void IOAudioHDAController::setupOutputs() {
     // Audio function group of each codec used to D0 once, then give it time to settle.
     uint32_t powered = 0;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
@@ -965,6 +1032,7 @@ void IOAudioHDAController::setupOutputs(uint16_t format) {
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
         bool digital = outputKind[i] == hda::kKindDigital || outputKind[i] == hda::kKindHDMI;
+        uint16_t format = streamFormatFor(false, groupOf(i));
         configurePath(outputPaths[i], format, i == hda::kOutputHeadphones, digital);
         if (i == mirrorGroup) {
             for (int k = 0; k < numMirrors; k++) configurePath(mirrorPaths[k], format, false, true);
@@ -1192,7 +1260,8 @@ uint32_t IOAudioHDAController::boostStep(uint32_t caps, uint32_t maxQuarterDb) {
     return best;
 }
 
-void IOAudioHDAController::setupInput(uint16_t format) {
+void IOAudioHDAController::setupInput() {
+    uint16_t format = streamFormatFor(true, 0);
     const hda::Codec *codec = findCodec(inputPath.codec);
     if (!codec) return;
     const hda::Widget *adc = findWidget(codec, inputPath.adc);
@@ -1717,12 +1786,12 @@ void IOAudioHDAController::restoreAfterWake() {
     }
 
     // Same codec setup as at start; the widget graph and paths found at start are reused.
-    setupOutputs(hda::kFormat48k16Stereo);
+    setupOutputs();
     for (int i = 0; i < hda::kMaxOutputs; i++) dacUser[i] = -1;   // the engines re-attach when they resume
     if (splitOutputs) applySplitRoute();
     else              applyOutputRoute(activeOutput);
     if (inputEngine) {
-        setupInput(hda::kFormat48k16Stereo);
+        setupInput();
         setupMicJack();
     }
     disableUnusedPins();

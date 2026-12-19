@@ -72,6 +72,13 @@ public:
     SInt32 inputSourceValue(const char **name) const;   // the only input, named after its pin
     void selectDataSource(bool input, SInt32 value);
     bool onRadeonGraphics() const { return pciVendor == 0x1002; }
+    // Whether every output amp of this device can mute. When one cannot (many DAC amps only have
+    // gain steps), the hardware ignores the mute bit and the engine mutes the samples instead.
+    bool outputCanMute(int group) const { return group >= 0 && group < hda::kMaxOutputs && volumeMuteCapable[group]; }
+    // Stream format of an engine (hda::kFormat48k16Stereo or ...24Stereo): the same value goes to
+    // the stream descriptor and to the converters, so the engine asks here and the codec setup
+    // uses the same answer.
+    uint16_t streamFormatFor(bool input, int group) const;
 
 private:
     uint16_t pciVendor {0};
@@ -136,7 +143,14 @@ private:
     struct VolumeNode { uint8_t codec; uint8_t node; bool inputAmp; uint8_t index; };
     VolumeNode volumeNodes[hda::kMaxOutputs][3] {};
     uint32_t numVolumeNodes[hda::kMaxOutputs] {};
+    bool volumeMuteCapable[hda::kMaxOutputs] {};
     uint32_t volumeSteps[hda::kMaxOutputs] {}, volumeStepSize[hda::kMaxOutputs] {}, volumeOffset[hda::kMaxOutputs] {};
+    // Sample size of each converter, decided once when the paths are known: 24 bits when the
+    // converter says it can carry them and the output is analog, 16 bits otherwise.
+    uint16_t outputFormat[hda::kMaxOutputs] {};
+    uint16_t inputFormat {hda::kFormat48k16Stereo};
+    uint16_t converterFormat(const hda::Codec *codec, const hda::Widget *converter, bool digital);
+    void chooseSampleFormats();
     bool splitOutputs {false};          // one audio device per output (speakers, headphones, line out)
     IOAudioHDAEngine *groupEngine[hda::kMaxOutputs] {};
     bool hotplugHeadphones {false};     // Headphones device exists only while plugged
@@ -187,7 +201,7 @@ private:
     void setPowerD0(const hda::Codec *codec, const hda::Widget *widget);
     void unmuteOutputAmp(const hda::Codec *codec, const hda::Widget *widget);
     void configurePath(const hda::OutputPath &path, uint16_t format, bool headphones, bool digital);
-    void setupOutputs(uint16_t format);
+    void setupOutputs();
     void addVolumeNode(const hda::OutputPath &path, int group);
     int groupOf(int index) const { return splitOutputs ? index : 0; }
     bool sameDAC(int a, int b) const {
@@ -232,7 +246,7 @@ private:
     static void requestFamilyLoad(thread_call_param_t owner, thread_call_param_t);
     int graftAppleFamily();
     bool createAudioDevices();
-    void setupInput(uint16_t format);
+    void setupInput();
     void publishVolume(const char *key, uint32_t codec, uint32_t node, uint32_t caps);
 
     OSDictionary *probeCodec(uint32_t address);

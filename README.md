@@ -66,13 +66,13 @@ The trade-off: a hand-made AppleALC layout can include fixes for one specific ma
 
 ## Features
 
-- **Playback** through the controller's DMA output streams, 48 kHz, 16-bit, stereo
+- **Playback** through the controller's DMA output streams, 48 kHz stereo: 24-bit analog when supported by the codec, and 16-bit digital
 - **One device per output**: Line Out, Internal Speakers and Headphones each appear in the Sound settings with their own name, type and volume
 - **Every output jack**: desktop boards with several rear outputs get one device per jack, named by the jack colour the firmware declares (**Line Out (Green)**, **Line Out (Black)**, **Line Out (Orange)**), plus **Digital Out** for the S/PDIF optical output. Each jack has its own converter, so they never change what the others play
 - **HDMI and DisplayPort on Intel graphics** (Haswell and later): the display's port is read from the Intel framebuffer, so the sound goes to the connector the display is on, even when the firmware does not declare it
 - **Names in your language**: with the `iahda-lang` boot argument, the outputs and inputs are named in one of 27 languages
 - **Headphones appear when plugged in**: the Headphones device is added when headphones are plugged in and removed when they are unplugged. The internal speakers turn off while headphones are in, and macOS shows the headphone icon
-- **Hardware volume and mute** on the codec amplifiers, with the real dB range read from the codec
+- **Hardware volume** on codec amplifiers, with the real dB range read from the codec; outputs whose amplifiers cannot mute use sample-based mute
 - **Software volume** on outputs without an amplifier (HDMI, DisplayPort, S/PDIF): volume, balance and mute in 63 steps of 1 dB, applied to the samples. At full volume the signal is left untouched
 - **Built-in microphone** with an input level control, shown as **Internal Microphone**
 - **Digital microphones**: the built-in digital microphone of laptops gets its boost amplifier raised (up to +30 dB), so it records at a normal level
@@ -155,6 +155,8 @@ ioreg -l | grep -i "IOAudioHDA"
 | `IOAudioHDAFamily` | `macOS IOAudioFamily (grafted)` once IOAudioHDA has joined macOS's IOAudioFamily |
 | `IOAudioHDAController` | PCI IDs, capabilities and number of streams |
 | `IOAudioHDABufferFrames` | DMA ring size in sample frames (32768) |
+| `IOAudioHDAMuteMode` | Output mute path: `hardware`, `sample-fallback`, or `sample-volume` |
+| `IOAudioHDAMuted` | Current mute state on the audio engine (0 unmuted, 1 muted) |
 | `IOAudioHDACodecs` | Every codec with its function groups and widget graph |
 | `IOAudioHDASpeakerPath`, `IOAudioHDAHeadphonePath`, `IOAudioHDALineOutPath` | Output paths in use |
 | `IOAudioHDAExtraOutputs` | The other output jacks (more line outs, S/PDIF), each with its name and path |
