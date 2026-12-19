@@ -28,6 +28,23 @@ namespace {
 constexpr uint32_t kMaxFunctionGroups = 8;
 constexpr uint32_t kMaxFailedNodes    = 4;  // consecutive silent nodes before giving up on a codec
 
+// AMD HDA-function PCI IDs for Radeon families with native macOS graphics
+// support. These are the audio-function IDs, not the GPU-function IDs.
+bool isNativeRadeonGPUAudio(uint16_t deviceID) {
+    switch (deviceID) {
+        case 0xAAE0: // Baffin / Polaris 11
+        case 0xAAF0: // Ellesmere / Polaris 10 and 20
+        case 0xAAF8: // Vega 10
+        case 0xAB00: // Baffin / Polaris 11
+        case 0xAB20: // Vega 20
+        case 0xAB28: // Navi 21 and Navi 23
+        case 0xAB38: // Navi 10
+            return true;
+        default:
+            return false;
+    }
+}
+
 const char *widgetTypeName(uint32_t type) {
     switch (type) {
         case hda::kWidgetAudioOut:   return "AudioOut";
@@ -130,6 +147,19 @@ IOService *IOAudioHDAController::probe(IOService *provider, SInt32 *score) {
     if (PE_parse_boot_argn("-iahdaoff", dummy, sizeof(dummy))) {
         LOG("disabled by -iahdaoff");
         return nullptr;
+    }
+    IOPCIDevice *device = OSDynamicCast(IOPCIDevice, provider);
+    if (device && device->configRead16(kIOPCIConfigVendorID) == 0x1002) {
+        uint16_t deviceID = device->configRead16(kIOPCIConfigDeviceID);
+        if (isNativeRadeonGPUAudio(deviceID)) {
+            char filterNativeRadeon[8];
+            if (PE_parse_boot_argn("-iahdaradoff", filterNativeRadeon, sizeof(filterNativeRadeon))) {
+                LOG("native AMD GPU audio [%04x:%04x] left to macOS by -iahdaradoff", 0x1002, deviceID);
+                return nullptr;
+            }
+            LOG("Radeon audio filter disabled; allowing IOAudioHDA for [%04x:%04x]", 0x1002, deviceID);
+        }
+        LOG("AMD GPU audio [%04x:%04x] not in native list; allowing IOAudioHDA", 0x1002, deviceID);
     }
     return super::probe(provider, score);
 }

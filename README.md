@@ -117,11 +117,14 @@ Reports for other controllers and codecs are welcome.
 
 AppleALC, VoodooHDA, SimpleHDA, HDAUniversal or an AppleHDA root patch. IOAudioHDA drives the audio controller on its own.
 
+The HDA engine uses a 32768-frame DMA ring buffer, which resolved recurring playback artifacts on an ALC897 system. By default, IOAudioHDA probes AMD Radeon HDMI/DisplayPort audio controllers as it does other HDA controllers. Add `-iahdaradoff` to leave recognized native Radeon GPU audio controllers to macOS.
+
 ### Boot argument
 
 | Argument | Effect |
 | :--- | :--- |
 | `-iahdaoff` | Disables IOAudioHDA |
+| `-iahdaradoff` | Enables the Radeon filter: leaves recognized native GPU audio controllers to macOS. Off by default; without this argument IOAudioHDA probes Radeon audio controllers as it does other HDA controllers. |
 | `iahda-lang=xx` | Names the outputs and inputs in this language instead of English, for example `iahda-lang=fr` |
 
 The kernel cannot know the language of your macOS session, so the language is chosen with this boot argument. Codes: `ar` `cs` `da` `de` `el` `en` `es` `fi` `fr` `he` `hu` `it` `ja` `ko` `nb` `nl` `pl` `pt-BR` `pt-PT` `ro` `ru` `sk` `sv` `tr` `uk` `zh-Hans` `zh-Hant`. Without the argument, or with an unknown code, the names stay in English.
@@ -151,6 +154,7 @@ ioreg -l | grep -i "IOAudioHDA"
 | `IOAudioHDAState` | `engine-active-in-out` or `engine-active` when audio works, `waiting-for-ioaudiofamily` while it waits for macOS, `graft-failed` if macOS's IOAudioFamily did not look as expected, `detected-no-output` on a controller with no output it can drive, or the step that failed |
 | `IOAudioHDAFamily` | `macOS IOAudioFamily (grafted)` once IOAudioHDA has joined macOS's IOAudioFamily |
 | `IOAudioHDAController` | PCI IDs, capabilities and number of streams |
+| `IOAudioHDABufferFrames` | DMA ring size in sample frames (32768) |
 | `IOAudioHDACodecs` | Every codec with its function groups and widget graph |
 | `IOAudioHDASpeakerPath`, `IOAudioHDAHeadphonePath`, `IOAudioHDALineOutPath` | Output paths in use |
 | `IOAudioHDAExtraOutputs` | The other output jacks (more line outs, S/PDIF), each with its name and path |

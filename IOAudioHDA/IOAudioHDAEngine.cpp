@@ -27,7 +27,8 @@ namespace {
 constexpr UInt32   kSampleRate      = 48000;
 constexpr UInt32   kChannels        = 2;
 constexpr UInt32   kBytesPerFrame   = kChannels * 2;        // 16-bit stereo
-constexpr UInt32   kFramesPerBuffer = 8192;                 // ~170 ms
+// Keep the larger DMA ring that eliminated recurring playback artifacts.
+constexpr UInt32   kFramesPerBuffer = 32768;                // ~683 ms at 48 kHz
 constexpr UInt32   kBufferSize      = kFramesPerBuffer * kBytesPerFrame;
 constexpr UInt32   kBDLEntries      = 2;
 constexpr UInt32   kBDLOffset       = 0;                    // BDL at the start of the DMA buffer
@@ -177,6 +178,7 @@ bool IOAudioHDAEngine::initHardware(IOService *provider) {
     IOAudioSampleRate rate = { kSampleRate, 0 };
     setSampleRate(&rate);
     setNumSampleFramesPerBuffer(kFramesPerBuffer);
+    setProperty("IOAudioHDABufferFrames", kFramesPerBuffer, 32);
     if (input) setInputSampleOffset(kSampleOffset);   // clients read this far behind the DMA position
     else       setSampleOffset(kSampleOffset);        // clients write this far ahead of it
 
