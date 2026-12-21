@@ -21,6 +21,9 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IONotifier.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOMessage.h>
 #include <kern/thread_call.h>
 #include <libkern/OSKextLib.h>
 
@@ -107,15 +110,17 @@ private:
     int mirrorGroup {-1};
     void setupMirrors(const hda::Codec *const *codecRefs);
     void enableIntelHDMICodec(uint32_t address, uint32_t vendorID);
+    static bool isIntelGen12DisplayCodec(uint32_t vendorID);
     static uint32_t intelVendorNode(uint32_t vendorID);
     bool showIntelDisplayPins(uint32_t address, uint32_t node, uint32_t *before, uint32_t *after);
     void fixIntelDisplayConnections(hda::Codec *codec, OSArray *lines);
     void setupAMDChannels(uint32_t codecAddress, uint32_t dac, uint32_t pin);
     bool amdFramebufferHasDisplay(IOService *framebuffer) const;
     void enableAMDFramebufferAudio(IOService *framebuffer);
-    void sendAudioInfoFrame(uint32_t codecAddress, uint32_t pin, bool displayPort);
+    void sendAudioInfoFrame(uint32_t codecAddress, uint32_t pin, bool displayPort, bool fullLength = false);
     void enableDigitalPin(const hda::Codec *codec, const hda::Widget *pin);
     void prepareHDMIStream(int group);
+    void prepareIntelGen12HDMIStream(int group, uint8_t streamTag);
     bool sameGraphics(IOService *framebuffer) const;
     bool pinIsDisplayPort(uint32_t codecAddress, uint32_t pin) const;
     uint32_t displayPortPins[16] {};                  // per codec: pins whose display is DisplayPort
@@ -188,7 +193,17 @@ private:
     void     write32(uint32_t offset, uint32_t value);
 
     void setState(const char *state);
-    bool resetController(uint16_t *codecMask);
+    bool resetController(uint16_t *codecMask, uint16_t expectedMask = 0);
+    uint16_t initialCodecMask {0};
+    uint16_t liveCodecMask {0xFFFF};
+    IONotifier *sleepWakeNotifier {nullptr};
+    bool wakeRestorePending {false};
+    bool wakeRetryNeeded {false};
+    static IOReturn sleepWakeHandler(void *target, void *refCon, UInt32 messageType,
+                                     IOService *provider, void *messageArgument, vm_size_t argSize);
+    static IOReturn sleepWakeAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
+    IOMemoryMap *beginIntelDisplayAudioWake(uint32_t *savedChicken);
+    void endIntelDisplayAudioWake(IOMemoryMap *gfxMap, uint32_t savedChicken);
     void restoreAfterWake();
     void quietOutputs();
     bool getParameter(uint32_t codec, uint32_t node, uint32_t parameter, uint32_t *value);
