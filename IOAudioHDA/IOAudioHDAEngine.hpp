@@ -28,6 +28,8 @@ public:
     bool initWithController(IOAudioHDAController *controller, bool input, int group);
     void renameDataSource();              // the output's name changed: show it in the data source too
     void notifyDataSource(SInt32 value);  // the controller switched the data source (jack change)
+    void refreshDataSources();            // add or drop selections (the microphone jack appeared or went)
+    void renameInputDevice();             // the active microphone changed: the device name follows it
     OSString *getLocalUniqueID() override;
     void restoreLevels();             // re-applies the current volume and mute (after wake)
 
@@ -76,6 +78,8 @@ private:
     void applyLevels();
 
     IOAudioSelectorControl *dataSource {nullptr};
+    SInt32 dataSourceValues[3] {0, 0, 0};   // the selections currently in the selector
+    uint32_t dataSourceCount {0};
 
     bool createControls();
     void createDataSource();

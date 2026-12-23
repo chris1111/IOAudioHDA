@@ -39,7 +39,6 @@ public:
     IOReturn performPowerStateChange(IOAudioDevicePowerState oldPowerState,
                                      IOAudioDevicePowerState newPowerState,
                                      UInt32 *microsecondsUntilComplete) override;
-    void systemWillShutdown(IOOptionBits specifier) override;
     void stop(IOService *provider) override;
     void free() override;
 
@@ -69,6 +68,7 @@ public:
     // Data sources: output = one per output found (speakers, line out, headphones),
     // input = built-in / external microphone. Fewer than 2 means no selector.
     uint32_t dataSources(bool input, SInt32 *values, const char **names, uint32_t max) const;
+    bool micJackAvailable() const;   // is the microphone jack listed right now (something plugged)
     SInt32 currentDataSource(bool input) const;
     SInt32 inputSourceValue(const char **name) const;   // the only input, named after its pin
     void selectDataSource(bool input, SInt32 value);
@@ -166,6 +166,7 @@ private:
     // Jack detection (polled)
     hda::InputPath micJackPath {};
     bool micSwitch {false}, micPlugged {false}, micJackActive {false};
+    bool micSourceListed {false};   // what the data source selector holds right now (must be remembered)
     bool outputPresence[hda::kMaxOutputs] {};  // output pin reports plug presence
     bool outputPlugged[hda::kMaxOutputs] {};
     int activeOutput {-1};              // index in outputPaths of the only enabled output
@@ -214,6 +215,8 @@ private:
     void setOutputPin(int index, bool on);
     void disableUnusedPins();
     bool findInputPath(const hda::Codec *codec, int pass, hda::InputPath *path) const;
+    bool findInputPathPass(const hda::Codec *codec, int pass, bool preferCombo, hda::InputPath *path) const;
+    bool mixerCarriesMicJack(const hda::Codec *codec, uint32_t node) const;
     void setupMicJack();
     bool readPresence(uint32_t codec, uint32_t node, bool trigger);
     void applyOutputRoute(int index);
@@ -224,6 +227,15 @@ private:
     static void jackTimerFired(OSObject *owner, IOTimerEventSource *sender);
     void pollJacks();
     void syncHeadphoneDevice();
+
+    // Codec specific fixes and their guard (CodecQuirks.cpp)
+    void applyCodecQuirks(hda::Codec *codec);
+    void checkCodecQuirks();
+    uint32_t quirkVendorID {0};
+    uint8_t  quirkWatchPin {0};
+    uint8_t  quirkWatchControl {0};
+    bool     quirkWarned {false};
+    uint32_t quirkGuardTicks {0};    // the guard reads the codec once every kQuirkGuardTicks
 
     // Graft onto macOS's IOAudioFamily, then create the audio devices
     IOTimerEventSource *familyTimer {nullptr};
