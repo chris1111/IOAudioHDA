@@ -97,6 +97,7 @@ The trade-off: a hand-made AppleALC layout can include fixes for one specific ma
 | Generic All-in-One 3, Ivy Bridge, i3-3110M (tester LockDown) | Intel 7 Series `8086:1e20` | Realtek ALC662 `0x10ec0662` | Monterey 12.7.6 | — | Playback, Intel HDMI audio (`8086:2806`), Line Out, microphone |
 | Gigabyte B760M D2H, Radeon RX 6600 XT (tester wppley) | Intel B760 | Realtek ALC897 | Tahoe 26 | OpenCore | Working |
 | HP EliteDesk G4 SFF, i7-8700, Radeon PRO WX2100 | — | — | — | OpenCore | Working |
+| MSI Pro Z690-A, Intel Core i9-12900K (tester safari13) | Intel Alder Lake PCH `8086:7ad0` | Realtek ALC897 `0x10ec0897` | Tahoe 26.7.6 | OpenCore | Working |
 
 Reports for other controllers and codecs are welcome.
 
