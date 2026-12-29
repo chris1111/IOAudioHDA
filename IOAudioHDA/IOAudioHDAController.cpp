@@ -284,7 +284,31 @@ bool IOAudioHDAController::startHardware() {
     chooseLanguage();
     hda::DigitalSink *sinks = IONewZero(hda::DigitalSink, hda::kMaxSinks);
     int numSinks = sinks ? detectDigitalSinks(sinks) : 0;
-    hda::planOutputs(codecRefs, numCodecs, outputStreams, plan, lang(), sinks, numSinks);
+    // The internal speaker, for a machine whose firmware has no speaker pin (an all-in-one with
+    // its speakers on the pin labelled Headphones): found by itself on a known board, or named
+    // by iahda-speaker=0xNN; iahda-speaker=0 turns the automatic rule off.
+    uint32_t speakerArg = 0, speakerPin = 0;
+    bool autoSpeaker = true;
+    if (PE_parse_boot_argn("iahda-speaker", &speakerArg, sizeof(speakerArg))) {
+        if (speakerArg == 0) {
+            autoSpeaker = false;
+            LOG("iahda-speaker=0: automatic internal speaker rule off");
+        } else if (speakerArg > 0xFF) {
+            LOG("iahda-speaker: pin number must be between 0x01 and 0xff, ignored");
+        } else {
+            speakerPin = speakerArg;
+        }
+    }
+    hda::planOutputs(codecRefs, numCodecs, outputStreams, plan, lang(), sinks, numSinks, speakerPin, autoSpeaker);
+    if (plan->speakerFixup) {
+        LOG("internal speaker: Pin 0x%02x (known board, the firmware describes none)", plan->path[hda::kOutputSpeaker].pin);
+    } else if (speakerPin) {
+        if (plan->valid[hda::kOutputSpeaker] && plan->path[hda::kOutputSpeaker].pin == speakerPin) {
+            LOG("iahda-speaker: Pin 0x%02x is the internal speaker", speakerPin);
+        } else {
+            LOG("iahda-speaker=0x%02x ignored: no analog output pin with that number", speakerPin);
+        }
+    }
     if (sinks) IODelete(sinks, hda::DigitalSink, hda::kMaxSinks);
     splitOutputs = plan->split;
     numMenuOutputs = plan->split ? plan->count : 0;
