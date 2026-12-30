@@ -8,6 +8,7 @@
 #include "IOAudioHDAController.hpp"
 #include "IOAudioHDAEngine.hpp"
 #include "HDARegisters.hpp"
+#include "CodecQuirks.hpp"
 #include "IOAudioPort.h"
 #include "IOAudioStream.h"
 #include "IOAudioControl.h"
@@ -1417,7 +1418,10 @@ void IOAudioHDAController::setupMicJack() {
     const hda::Widget *via = jack.via ? findWidget(codec, jack.via) : nullptr;
     const hda::Widget *pin = findWidget(codec, jack.pin);
     bool selectorSwitch = via && via->type == hda::kWidgetSelector;
-    bool mixerSwitch = via && via->type == hda::kWidgetMixer;   // combo jack: mute one input of the mixer
+    // The mixer route is this PR's addition and only applies to a codec the quirk table knows:
+    // everywhere else the selector and ADC routes below are the ones that shipped.
+    bool mixerSwitch = via && via->type == hda::kWidgetMixer &&
+                       quirks::find(codec->vendorID, codec->subsystemID) != nullptr;
     bool adcSwitch = !jack.via && adc && adc->numConnections > 1;
     if (!(selectorSwitch || mixerSwitch || adcSwitch) || !pin || !(pin->pinCaps & hda::kPinCapsPresence)) return;
 
@@ -1450,8 +1454,9 @@ void IOAudioHDAController::setupMicJack() {
     setProperty("IOAudioHDAMicJackPath", text);
     LOG("IOAudioHDAMicJackPath %s", text);
 
-    // A defined starting state: the built-in microphone open, the jack microphone muted.
-    applyInputRoute(false);
+    // A defined starting state for the mixer route: the built-in microphone open, the jack
+    // microphone muted. The selector and ADC routes keep the state the firmware left them in.
+    if (mixerSwitch) applyInputRoute(false);
 }
 
 // MARK: - Jack presence and routing

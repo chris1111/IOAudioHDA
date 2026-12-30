@@ -235,7 +235,6 @@ private:
     uint32_t quirkVendorID {0};
     uint8_t  quirkWatchPin {0};
     uint8_t  quirkWatchControl {0};
-    bool     quirkLearnControl {false};
     bool     quirkWarned {false};
 
     // Graft onto macOS's IOAudioFamily, then create the audio devices

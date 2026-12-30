@@ -64,9 +64,8 @@ static const Verb kALC256ComboJack[] = {
     // 0x19 declared as "Mic In, 1/8 inch jack" (0x01A19030). Dell and most other vendors ship
     // this pin as "None / Speaker" (0x411111f0), which the path planner rightly ignores: a pin
     // whose configuration default is not a jack microphone is never offered as an input. The
-    // rewrite is written on every start and after every wake, even when the pin already reads
-    // this value: a codec reset drops it, and the cached copy in the widget table cannot be
-    // trusted to decide (see applyCodecQuirks).
+    // rewrite is sent unconditionally, on every start and after every wake: a codec reset drops
+    // it, and the cached copy cannot be trusted to decide.
     { 0x19, hda::kVerbSetConfigDefault0 + 0, 0x30, kWidth8 },
     { 0x19, hda::kVerbSetConfigDefault0 + 1, 0x90, kWidth8 },
     { 0x19, hda::kVerbSetConfigDefault0 + 2, 0xA1, kWidth8 },
@@ -168,9 +167,7 @@ void IOAudioHDAController::applyCodecQuirks(hda::Codec *codec) {
     }
 
     // The planner reads the cached configuration default, so a rewritten pin has to be updated
-    // there as well, not only in the codec. The bytes are written unconditionally: firmware
-    // that already declares the jack correctly loses the write on the next codec reset, and the
-    // cache cannot be used to decide because it does not follow that reset either.
+    // there as well, not only in the codec.
     for (uint32_t i = 0; i < numPending; i++) {
         hda::Widget *pin = nullptr;
         for (uint32_t w = 0; w < codec->numWidgets; w++) {
@@ -196,7 +193,6 @@ void IOAudioHDAController::applyCodecQuirks(hda::Codec *codec) {
         quirkVendorID = codec->vendorID;
         quirkWatchPin = quirk->watchPin;
         quirkWatchControl = static_cast<uint8_t>(hda::kPinControlIn | hda::kPinControlVRef80);
-        quirkLearnControl = true;
         quirkWarned = false;
     }
 
@@ -233,23 +229,9 @@ void IOAudioHDAController::checkCodecQuirks() {
 
     uint32_t control = 0;
     if (!sendVerb(codec->address, quirkWatchPin, hda::kVerbGetPinControl, 0, &control)) return;
-
-    const uint8_t current = static_cast<uint8_t>(control & 0xFF);
-    if (quirkLearnControl) {
-        // First look after the quirk was applied. A codec does not have to accept every bit that
-        // was written: this ALC256 answers 0x30 to a 0x24 write, keeping input enable and one
-        // VREF bit of its own. Guard what the codec actually holds — comparing against the value
-        // that was written instead rewrites the same register four times a second for as long as
-        // the machine is up, which is the behaviour the userspace daemon was replaced for.
-        quirkLearnControl = false;
-        quirkWatchControl = current;
-        LOG("quirk: pin 0x%02x holds 0x%02x after the write, guarding that state",
-            quirkWatchPin, current);
-        return;
-    }
-    if (current == quirkWatchControl) return;
+    if (static_cast<uint8_t>(control & 0xFF) == quirkWatchControl) return;
 
     LOG("quirk: pin 0x%02x control is 0x%02x instead of 0x%02x, restored",
-        quirkWatchPin, current, quirkWatchControl);
+        quirkWatchPin, control & 0xFF, quirkWatchControl);
     sendVerb(codec->address, quirkWatchPin, hda::kVerbSetPinControl, quirkWatchControl, nullptr);
 }
