@@ -8,6 +8,7 @@
 #include "IOAudioHDAController.hpp"
 #include "IOAudioHDAEngine.hpp"
 #include "HDARegisters.hpp"
+#include "CodecQuirks.hpp"
 #include "IOAudioPort.h"
 #include "IOAudioStream.h"
 #include "IOAudioControl.h"
@@ -270,6 +271,11 @@ bool IOAudioHDAController::startHardware() {
 
     setProperty("IOAudioHDACodecs", codecList);
     codecList->release();
+
+    // Codec specific fixes, before anything is planned: the planner reads the pin configuration
+    // and the pin capabilities, so a jack that a quirk turns into a microphone has to be patched
+    // first (CodecQuirks.cpp).
+    for (uint32_t i = 0; i < numCodecs && i < hda::kMaxCodecs; i++) applyCodecQuirks(codecs[i]);
 
     // Outputs: the main ones (speakers, headphones, line out) as before, then the other output
     // jacks of the same codec (more line outs, S/PDIF), each one with its own audio device.
@@ -1149,9 +1155,9 @@ const char *IOAudioHDAController::outputDeviceName(int group) const {
 
 // The input device's name, shown by Audio MIDI Setup and System Information (Sound settings
 // show the data source instead). One input: named after its pin, like its data source.
-// Built-in and jack microphones on one device: the generic word, true for both.
+// Built-in and jack microphones on one device: the name follows whichever is active.
 const char *IOAudioHDAController::inputName() const {
-    if (micSwitch) return lang().microphone;
+    if (micSwitch) return micJackActive ? lang().externalMic : lang().internalMic;
     if (!inputPathValid) return "IOAudioHDA Input";
     const char *name = nullptr;
     inputSourceValue(&name);
@@ -1228,7 +1234,30 @@ void IOAudioHDAController::stopConverters(bool input, int group) {
 
 // MARK: - Input path
 
+// A mixer that collects a microphone jack pin (a combo jack) next to the built-in microphone.
+bool IOAudioHDAController::mixerCarriesMicJack(const hda::Codec *codec, uint32_t node) const {
+    const hda::Widget *mixer = findWidget(codec, node);
+    if (!mixer || mixer->type != hda::kWidgetMixer) return false;
+    for (uint32_t i = 0; i < mixer->numConnections; i++) {
+        const hda::Widget *pin = findWidget(codec, mixer->connections[i]);
+        if (!pin || pin->type != hda::kWidgetPin || !(pin->pinCaps & hda::kPinCapsInput)) continue;
+        if (hda::pinDevice(pin->config) != hda::kPinDeviceMicIn) continue;
+        if (hda::pinConnectivity(pin->config) != hda::kPinConnectivityJack) continue;
+        return true;
+    }
+    return false;
+}
+
 bool IOAudioHDAController::findInputPath(const hda::Codec *codec, int pass, hda::InputPath *path) const {
+    // The built-in microphone is best taken through the same mixer that the jack's microphone
+    // enters (combo jack machines): then plugging a headset is one amp mute instead of a new
+    // ADC and a restart of the input engine. Only when no such path exists the plain search runs.
+    if (pass == 0 && findInputPathPass(codec, 0, true, path)) return true;
+    return findInputPathPass(codec, pass, false, path);
+}
+
+bool IOAudioHDAController::findInputPathPass(const hda::Codec *codec, int pass, bool preferCombo,
+                                             hda::InputPath *path) const {
     // Pass 0: built-in microphone, pass 1: microphone jack, pass 2: line in.
     {
         for (uint32_t i = 0; i < codec->numWidgets; i++) {
@@ -1253,6 +1282,7 @@ bool IOAudioHDAController::findInputPath(const hda::Codec *codec, int pass, hda:
                     }
                     const hda::Widget *via = findWidget(codec, adc->connections[c]);
                     if (!via || (via->type != hda::kWidgetSelector && via->type != hda::kWidgetMixer)) continue;
+                    if (preferCombo && !mixerCarriesMicJack(codec, via->node)) continue;
                     for (uint32_t v = 0; v < via->numConnections; v++) {
                         if (via->connections[v] == pin->node) {
                             *path = { codec->address, adc->node, via->node, pin->node,
@@ -1388,8 +1418,12 @@ void IOAudioHDAController::setupMicJack() {
     const hda::Widget *via = jack.via ? findWidget(codec, jack.via) : nullptr;
     const hda::Widget *pin = findWidget(codec, jack.pin);
     bool selectorSwitch = via && via->type == hda::kWidgetSelector;
+    // The mixer route is this PR's addition and only applies to a codec the quirk table knows:
+    // everywhere else the selector and ADC routes below are the ones that shipped.
+    bool mixerSwitch = via && via->type == hda::kWidgetMixer &&
+                       quirks::find(codec->vendorID, codec->subsystemID) != nullptr;
     bool adcSwitch = !jack.via && adc && adc->numConnections > 1;
-    if (!(selectorSwitch || adcSwitch) || !pin || !(pin->pinCaps & hda::kPinCapsPresence)) return;
+    if (!(selectorSwitch || mixerSwitch || adcSwitch) || !pin || !(pin->pinCaps & hda::kPinCapsPresence)) return;
 
     // Prepare the jack pin now (input, bias voltage, boost amp at 0 dB); only the selector changes later.
     setPowerD0(codec, pin);
@@ -1419,6 +1453,10 @@ void IOAudioHDAController::setupMicJack() {
     }
     setProperty("IOAudioHDAMicJackPath", text);
     LOG("IOAudioHDAMicJackPath %s", text);
+
+    // A defined starting state for the mixer route: the built-in microphone open, the jack
+    // microphone muted. The selector and ADC routes keep the state the firmware left them in.
+    if (mixerSwitch) applyInputRoute(false);
 }
 
 // MARK: - Jack presence and routing
@@ -1544,7 +1582,21 @@ void IOAudioHDAController::applySplitRoute() {
 void IOAudioHDAController::applyInputRoute(bool jack) {
     if (!micSwitch) return;
     const hda::InputPath &path = jack ? micJackPath : inputPath;
-    if (path.via) {
+    const hda::Codec *codec = findCodec(path.codec);
+    const hda::Widget *via = codec && path.via ? findWidget(codec, path.via) : nullptr;
+    if (via && via->type == hda::kWidgetMixer) {
+        // Two microphones are two inputs of the same mixer: a mixer has no Connection Select,
+        // so the switch is one amp per input, the selected one open and the others muted.
+        uint32_t gain = ampOffset(codec, via, false);
+        uint32_t inputs = via->numConnections ? via->numConnections : 1u;
+        if (inputs > 16) inputs = 16;   // the amp index field is 4 bits
+        for (uint32_t index = 0; index < inputs; index++) {
+            const bool selected = index == path.viaConnection;
+            sendVerb16(codec->address, via->node, hda::kVerbSetAmpGainMute,
+                       hda::kAmpInput | hda::kAmpLeft | hda::kAmpRight | (index << 8) |
+                       (selected ? gain : 0x80u));
+        }
+    } else if (via) {
         sendVerb(path.codec, path.via, hda::kVerbSetConnectSelect, path.viaConnection, nullptr);
     } else {
         sendVerb(path.codec, path.adc, hda::kVerbSetConnectSelect, path.adcConnection, nullptr);
@@ -1556,13 +1608,24 @@ void IOAudioHDAController::applyInputRoute(bool jack) {
         }
     }
     micJackActive = jack;
+    setProperty("IOAudioHDAMicActive", jack ? "external" : "internal");
     LOG("input route: %s", jack ? "microphone jack" : "built-in microphone");
+}
+
+// The microphone side of a combo jack is offered only while something is plugged into the jack,
+// like the external microphone of an Apple machine. Some Realtek machines sense the plug on the
+// headphone pin only, so either pin counts.
+bool IOAudioHDAController::micJackAvailable() const {
+    if (!micSwitch) return false;
+    if (micPlugged) return true;
+    const int hp = hda::kOutputHeadphones;
+    return outputPathValid[hp] && outputPresence[hp] && outputPlugged[hp];
 }
 
 uint32_t IOAudioHDAController::dataSources(bool input, SInt32 *values, const char **names, uint32_t max) const {
     uint32_t count = 0;
     if (input) {
-        if (micSwitch && max >= 2) {
+        if (micSwitch && micJackAvailable() && max >= 2) {
             values[0] = kIOAudioSelectorControlSelectionValueInternalMicrophone; names[0] = lang().internalMic;
             values[1] = kIOAudioSelectorControlSelectionValueExternalMicrophone; names[1] = lang().externalMic;
             return 2;
@@ -1634,6 +1697,8 @@ SInt32 IOAudioHDAController::currentDataSource(bool input) const {
 void IOAudioHDAController::selectDataSource(bool input, SInt32 value) {
     // Manual choice from the Sound menu; the next plug or unplug chooses again.
     if (input) {
+        // Nothing plugged into the microphone jack: the external source does not exist yet.
+        if (value == kIOAudioSelectorControlSelectionValueExternalMicrophone && !micJackAvailable()) return;
         applyInputRoute(value == kIOAudioSelectorControlSelectionValueExternalMicrophone);
         return;
     }
@@ -1649,7 +1714,7 @@ void IOAudioHDAController::selectDataSource(bool input, SInt32 value) {
 void IOAudioHDAController::startJackDetection() {
     bool headphones = outputPathValid[1] && outputPresence[1];
     bool lineOut = outputPathValid[2] && outputPresence[2];
-    if (!headphones && !lineOut && !micSwitch) return;
+    if (!headphones && !lineOut && !micSwitch && !quirkWatchPin) return;
     jackTimer = IOTimerEventSource::timerEventSource(this, jackTimerFired);
     if (!jackTimer || getWorkLoop()->addEventSource(jackTimer) != kIOReturnSuccess) {
         LOG("cannot create the jack timer");
@@ -1671,6 +1736,7 @@ void IOAudioHDAController::jackTimerFired(OSObject *owner, IOTimerEventSource *s
     if (!self) return;
     self->pollJacks();
     self->syncHeadphoneDevice();
+    self->checkCodecQuirks();       // guard: restores the quirk state if something cleared it
     sender->setTimeoutMS(250);
 }
 
@@ -1735,7 +1801,36 @@ void IOAudioHDAController::pollJacks() {
         if (!jackStateKnown || plugged != micPlugged) {
             micPlugged = plugged;
             applyInputRoute(plugged);
-            if (inputEngine) inputEngine->notifyDataSource(currentDataSource(true));
+            if (inputEngine) {
+                inputEngine->renameInputDevice();
+                inputEngine->notifyDataSource(currentDataSource(true));
+            }
+        }
+    }
+    // The external microphone appears in Sound settings with the plug and leaves with it,
+    // whichever of the two pins reported it. What the selector holds is remembered: the jack's
+    // presence and the headphone's can both change inside one poll, so recomputing "before"
+    // here would always look unchanged.
+    if (micSwitch) {
+        const bool available = micJackAvailable();
+        if (available != micSourceListed || !jackStateKnown) {
+            micSourceListed = available;
+            setProperty("IOAudioHDAMicJackPlugged", available);
+
+            char text[128];
+            SInt32 values[3] {0, 0, 0};
+            const char *names[3] {nullptr, nullptr, nullptr};
+            const uint32_t count = dataSources(true, values, names, 3);
+            snprintf(text, sizeof(text), "%u: %s%s%s", count, names[0] ? names[0] : "-",
+                     names[1] ? " + " : "", names[1] ? names[1] : "");
+            setProperty("IOAudioHDAInputSources", text);
+
+            if (inputEngine) {
+                // The value moves off a selection that is about to disappear, then the list is rebuilt.
+                inputEngine->notifyDataSource(currentDataSource(true));
+                inputEngine->refreshDataSources();
+            }
+            LOG("microphone jack %s: %s", available ? "listed" : "not listed", text);
         }
     }
     jackStateKnown = true;
@@ -1820,6 +1915,8 @@ void IOAudioHDAController::restoreAfterWake() {
     }
 
     // Same codec setup as at start; the widget graph and paths found at start are reused.
+    // The codec forgot its vendor coefficients in the reset, so the quirks go back in first.
+    for (uint32_t i = 0; i < numCodecs && i < hda::kMaxCodecs; i++) applyCodecQuirks(codecs[i]);
     setupOutputs();
     for (int i = 0; i < hda::kMaxOutputs; i++) dacUser[i] = -1;   // the engines re-attach when they resume
     if (splitOutputs) applySplitRoute();

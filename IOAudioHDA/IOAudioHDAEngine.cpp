@@ -511,10 +511,39 @@ void IOAudioHDAEngine::createDataSource() {
         : IOAudioSelectorControl::createOutputSelector(initial, kIOAudioControlChannelIDAll);
     if (!dataSource) return;
 
-    for (uint32_t i = 0; i < count; i++) dataSource->addAvailableSelection(values[i], names[i]);
+    for (uint32_t i = 0; i < count; i++) {
+        dataSource->addAvailableSelection(values[i], names[i]);
+        if (i < 3) dataSourceValues[i] = values[i];
+    }
+    dataSourceCount = count > 3 ? 3 : count;
     dataSource->setValueChangeHandler(dataSourceChanged, this);
     addDefaultAudioControl(dataSource);   // the engine keeps its own reference in dataSource
     LOG("%s data source selector ready (%u sources)", input ? "input" : "output", count);
+}
+
+// The microphone jack is listed only while something is plugged into it, the way the built-in
+// audio devices of Apple machines behave. The selector itself stays: selections that are gone
+// are removed and the new ones added, then the value is announced again.
+void IOAudioHDAEngine::refreshDataSources() {
+    if (!dataSource || !input) return;
+    SInt32 values[3] {0, 0, 0};
+    const char *names[3] {nullptr, nullptr, nullptr};
+    uint32_t count = controller->dataSources(true, values, names, 3);
+    if (!count) return;
+
+    for (uint32_t i = 0; i < dataSourceCount; i++) {
+        bool keep = false;
+        for (uint32_t k = 0; k < count; k++) keep = keep || (values[k] == dataSourceValues[i]);
+        if (!keep) dataSource->removeAvailableSelection(dataSourceValues[i]);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        bool known = false;
+        for (uint32_t k = 0; k < dataSourceCount; k++) known = known || (dataSourceValues[k] == values[i]);
+        if (!known) dataSource->addAvailableSelection(values[i], names[i]);
+    }
+    dataSourceCount = 0;
+    for (uint32_t i = 0; i < count && i < 3; i++) dataSourceValues[dataSourceCount++] = values[i];
+    LOG("%s data sources now %u", input ? "input" : "output", count);
 }
 
 // One device per output: its single data source carries the output's name, and Sound settings
@@ -538,6 +567,14 @@ void IOAudioHDAEngine::notifyDataSource(SInt32 value) {
         dataSource->hardwareValueChanged(number);   // tells CoreAudio, which updates the icon and name
         number->release();
     }
+}
+
+// The active microphone names the input device, so the row in Sound settings stops saying
+// "built-in" while the headset's microphone is the one being recorded.
+void IOAudioHDAEngine::renameInputDevice() {
+    if (!input) return;
+    const char *name = controller->inputName();
+    if (name) setDescription(name);
 }
 
 IOReturn IOAudioHDAEngine::dataSourceChanged(OSObject *target, IOAudioControl *control, SInt32 oldValue, SInt32 newValue) {

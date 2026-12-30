@@ -70,6 +70,7 @@ constexpr uint32_t kVerbGetConfigDefault = 0xF1C;
 constexpr uint32_t kVerbGetSubsystemID   = 0xF20;
 constexpr uint32_t kVerbGetPowerState    = 0xF05;
 constexpr uint32_t kVerbGetPinSense      = 0xF09;
+constexpr uint32_t kVerbGetPinControl    = 0xF1D;
 constexpr uint32_t kVerbExecutePinSense  = 0x709;
 constexpr uint32_t kPinSensePresence     = 1u << 31;
 constexpr uint32_t kVerbSetConnectSelect = 0x701;
@@ -77,6 +78,14 @@ constexpr uint32_t kVerbSetPowerState    = 0x705;
 constexpr uint32_t kVerbSetStreamChannel = 0x706;
 constexpr uint32_t kVerbSetPinControl    = 0x707;
 constexpr uint32_t kVerbSetEAPD          = 0x70C;
+// Vendor coefficients (Realtek and others): select a coefficient index, then write its value.
+// Each quirk entry declares its own payload width. The select is sent as a 12-bit verb with an
+// 8-bit payload (kWidth8 -> sendVerb, so the 12-bit spelling 0x500 is the correct one), the
+// coefficient write as a 4-bit verb with a 16-bit payload (kWidth16 -> sendVerb16, so 0x004).
+constexpr uint32_t kVerbSetCoefIndex     = 0x500;   // 12-bit verb: Set Coefficients Index
+constexpr uint32_t kVerbSetProcCoef      = 0x004;   // 4-bit verb: Set Processing Coefficient
+// Configuration default of a pin, one byte per verb: 0x71C to 0x71F.
+constexpr uint32_t kVerbSetConfigDefault0 = 0x71C;
 constexpr uint32_t kVerbSetDigiConvert1  = 0x70D;   // digital converter control, low byte
 constexpr uint32_t kVerbGetHDMIDipSize   = 0xF2E;   // payload 0x08: ELD buffer size
 constexpr uint32_t kVerbGetHDMIELDData   = 0xF2F;   // payload: byte index; bit 31 = valid
