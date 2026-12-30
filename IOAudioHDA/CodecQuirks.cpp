@@ -193,6 +193,7 @@ void IOAudioHDAController::applyCodecQuirks(hda::Codec *codec) {
         quirkVendorID = codec->vendorID;
         quirkWatchPin = quirk->watchPin;
         quirkWatchControl = static_cast<uint8_t>(hda::kPinControlIn | hda::kPinControlVRef80);
+        quirkLearnControl = true;
         quirkWarned = false;
     }
 
@@ -229,6 +230,18 @@ void IOAudioHDAController::checkCodecQuirks() {
 
     uint32_t control = 0;
     if (!sendVerb(codec->address, quirkWatchPin, hda::kVerbGetPinControl, 0, &control)) return;
+
+    // The quirk writes what the HDA spec asks for, but some codecs come back with a
+    // different value right after the write because the hardware keeps the low bits.
+    // Guarding a value the codec will never hold means rewriting the pin on every tick,
+    // so take what the codec actually kept the first time round and guard that instead.
+    if (quirkLearnControl) {
+        quirkLearnControl = false;
+        quirkWatchControl = static_cast<uint8_t>(control & 0xFF);
+        LOG("quirk: pin 0x%02x holds 0x%02x after the write, guarding that state",
+            quirkWatchPin, quirkWatchControl);
+    }
+
     if (static_cast<uint8_t>(control & 0xFF) == quirkWatchControl) return;
 
     LOG("quirk: pin 0x%02x control is 0x%02x instead of 0x%02x, restored",
