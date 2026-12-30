@@ -289,7 +289,31 @@ bool IOAudioHDAController::startHardware() {
     chooseLanguage();
     hda::DigitalSink *sinks = IONewZero(hda::DigitalSink, hda::kMaxSinks);
     int numSinks = sinks ? detectDigitalSinks(sinks) : 0;
-    hda::planOutputs(codecRefs, numCodecs, outputStreams, plan, lang(), sinks, numSinks);
+    // The internal speaker, for a machine whose firmware has no speaker pin (an all-in-one with
+    // its speakers on the pin labelled Headphones): found by itself on a known board, or named
+    // by iahda-speaker=0xNN; iahda-speaker=0 turns the automatic rule off.
+    uint32_t speakerArg = 0, speakerPin = 0;
+    bool autoSpeaker = true;
+    if (PE_parse_boot_argn("iahda-speaker", &speakerArg, sizeof(speakerArg))) {
+        if (speakerArg == 0) {
+            autoSpeaker = false;
+            LOG("iahda-speaker=0: automatic internal speaker rule off");
+        } else if (speakerArg > 0xFF) {
+            LOG("iahda-speaker: pin number must be between 0x01 and 0xff, ignored");
+        } else {
+            speakerPin = speakerArg;
+        }
+    }
+    hda::planOutputs(codecRefs, numCodecs, outputStreams, plan, lang(), sinks, numSinks, speakerPin, autoSpeaker);
+    if (plan->speakerFixup) {
+        LOG("internal speaker: Pin 0x%02x (known board, the firmware describes none)", plan->path[hda::kOutputSpeaker].pin);
+    } else if (speakerPin) {
+        if (plan->valid[hda::kOutputSpeaker] && plan->path[hda::kOutputSpeaker].pin == speakerPin) {
+            LOG("iahda-speaker: Pin 0x%02x is the internal speaker", speakerPin);
+        } else {
+            LOG("iahda-speaker=0x%02x ignored: no analog output pin with that number", speakerPin);
+        }
+    }
     if (sinks) IODelete(sinks, hda::DigitalSink, hda::kMaxSinks);
     splitOutputs = plan->split;
     numMenuOutputs = plan->split ? plan->count : 0;
@@ -1686,20 +1710,6 @@ void IOAudioHDAController::startJackDetection() {
     bool headphones = outputPathValid[1] && outputPresence[1];
     bool lineOut = outputPathValid[2] && outputPresence[2];
     if (!headphones && !lineOut && !micSwitch && !quirkWatchPin) return;
-
-    // -iahdanojackpoll: apply the jack state once and never poll again. Only for A/B tests of
-    // whether the 250 ms timer has any influence on playback: with it, plugging a headphone or
-    // a headset is not seen at all, the Headphones device never appears and the input stays on
-    // the built-in microphone.
-    char noPollFlag[8];
-    if (PE_parse_boot_argn("-iahdanojackpoll", noPollFlag, sizeof(noPollFlag))) {
-        pollJacks();
-        syncHeadphoneDevice();
-        setProperty("IOAudioHDAJackDetection", "polling disabled by -iahdanojackpoll");
-        LOG("jack polling disabled by -iahdanojackpoll");
-        return;
-    }
-
     jackTimer = IOTimerEventSource::timerEventSource(this, jackTimerFired);
     if (!jackTimer || getWorkLoop()->addEventSource(jackTimer) != kIOReturnSuccess) {
         LOG("cannot create the jack timer");
@@ -1840,6 +1850,16 @@ IOReturn IOAudioHDAController::performPowerStateChange(IOAudioDevicePowerState o
         restoreAfterWake();
     }
     return result;
+}
+
+// Restart and shutdown: macOS tells the power-managed drivers here. The outputs are quieted now,
+// while the codec still has power, so that nothing pops in the speakers when it loses it.
+void IOAudioHDAController::systemWillShutdown(IOOptionBits specifier) {
+    if (jackTimer) jackTimer->cancelTimeout();
+    if (displayTimer) displayTimer->cancelTimeout();
+    quietOutputs();
+    LOG("system %s", specifier == kIOMessageSystemWillRestart ? "restart" : "shutdown");
+    super::systemWillShutdown(specifier);
 }
 
 // Before the power goes (sleep, shutdown, restart): the amplifiers are muted first, then the

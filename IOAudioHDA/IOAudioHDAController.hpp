@@ -39,6 +39,7 @@ public:
     IOReturn performPowerStateChange(IOAudioDevicePowerState oldPowerState,
                                      IOAudioDevicePowerState newPowerState,
                                      UInt32 *microsecondsUntilComplete) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     void stop(IOService *provider) override;
     void free() override;
 
@@ -234,8 +235,8 @@ private:
     uint32_t quirkVendorID {0};
     uint8_t  quirkWatchPin {0};
     uint8_t  quirkWatchControl {0};
+    bool     quirkLearnControl {false};
     bool     quirkWarned {false};
-    uint32_t quirkGuardTicks {0};    // the guard reads the codec once every kQuirkGuardTicks
 
     // Graft onto macOS's IOAudioFamily, then create the audio devices
     IOTimerEventSource *familyTimer {nullptr};

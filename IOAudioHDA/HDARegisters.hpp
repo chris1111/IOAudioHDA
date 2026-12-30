@@ -79,9 +79,12 @@ constexpr uint32_t kVerbSetStreamChannel = 0x706;
 constexpr uint32_t kVerbSetPinControl    = 0x707;
 constexpr uint32_t kVerbSetEAPD          = 0x70C;
 // Vendor coefficients (Realtek and others): select a coefficient index, then write its value.
-// The write is a 4-bit verb with a 16-bit payload, so it goes through sendVerb16().
-constexpr uint32_t kVerbSetCoefIndex     = 0x500;
-constexpr uint32_t kVerbSetProcCoef      = 0x004;
+// Both are 16-bit payload verbs, so they go through sendVerb16(), which commands a 4-bit verb
+// at [19:16]: the constants below are the low nibble of the 12-bit verb number (0x500 -> 0x5,
+// 0x400 -> 0x4). Passing the 12-bit form here sends verb 0 and the write lands on whichever
+// coefficient the codec still has selected, which is silent, not loud.
+constexpr uint32_t kVerbSetCoefIndex     = 0x005;   // 0x500 in the 12-bit map: Set Coefficients Index
+constexpr uint32_t kVerbSetProcCoef      = 0x004;   // 0x400 in the 12-bit map: Set Processing Coefficient
 // Configuration default of a pin, one byte per verb: 0x71C to 0x71F.
 constexpr uint32_t kVerbSetConfigDefault0 = 0x71C;
 constexpr uint32_t kVerbSetDigiConvert1  = 0x70D;   // digital converter control, low byte

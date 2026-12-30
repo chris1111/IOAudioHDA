@@ -143,6 +143,18 @@ inline bool findOutputPath(const Codec *codec, uint32_t device, OutputPath *path
     return false;
 }
 
+// Same search, but never through this pin (used when a pin is declared as the internal speaker
+// by iahda-speaker=0xNN: it must not also be the headphones or the line out).
+inline bool findOutputPathSkipping(const Codec *codec, uint32_t device, uint32_t skipPin, OutputPath *path,
+                                   uint32_t excludeDAC = 0) {
+    for (uint32_t i = 0; i < codec->numWidgets; i++) {
+        const Widget *pin = &codec->widgets[i];
+        if (pin->node == skipPin || !isOutputPin(pin) || pinDevice(pin->config) != device) continue;
+        if (findPinPath(codec, pin, false, path, nullptr, nullptr, excludeDAC)) return true;
+    }
+    return false;
+}
+
 struct OutputPlan {
     OutputPath path[kMaxOutputs] {};
     bool       valid[kMaxOutputs] {};
@@ -156,6 +168,7 @@ struct OutputPlan {
     int        count {0};                   // valid outputs
     bool       split {false};               // one audio device per output
     bool       headphonesOwnDAC {false};
+    bool       speakerFixup {false};        // the internal speaker comes from the board table, not the firmware
 };
 
 inline void appendText(char *dst, uint32_t size, const char *src) {
@@ -204,9 +217,39 @@ inline void nameOutputs(OutputPlan *plan, const Words &words) {
     }
 }
 
+// Boards whose firmware describes no internal speaker although one is fitted: the speaker hangs
+// on a pin the firmware calls Headphones. Each entry matches one exact firmware pin table (codec
+// and subsystem ID, the speaker pin and its configuration, and one other pin of the same table),
+// so no other board can match it.
+struct SpeakerFixup {
+    uint32_t codecVendor;
+    uint32_t codecSubsystem;
+    uint8_t  pin;
+    uint32_t pinConfig;
+    uint8_t  otherPin;
+    uint32_t otherConfig;
+};
+constexpr SpeakerFixup kSpeakerFixups[] = {
+    { 0x10ec0662, 0x10ec0662, 0x14, 0x01214410, 0x1b, 0x02014120 },   // Ivy Bridge all-in-one, ALC662
+};
+
+inline uint32_t findSpeakerFixup(const Codec *const *codecs, uint32_t numCodecs) {
+    for (uint32_t c = 0; c < numCodecs && c < kMaxCodecs; c++) {
+        const Codec *codec = codecs[c];
+        for (const SpeakerFixup &fix : kSpeakerFixups) {
+            if (codec->vendorID != fix.codecVendor || codec->subsystemID != fix.codecSubsystem) continue;
+            const Widget *pin = findWidget(codec, fix.pin);
+            const Widget *other = findWidget(codec, fix.otherPin);
+            if (pin && other && pin->config == fix.pinConfig && other->config == fix.otherConfig) return fix.pin;
+        }
+    }
+    return 0;
+}
+
 // Decides the outputs. `outputStreams` is the number of output stream descriptors.
 inline void planOutputs(const Codec *const *codecs, uint32_t numCodecs, uint32_t outputStreams, OutputPlan *plan,
-                        const Words &words = englishWords(), const DigitalSink *sinks = nullptr, int numSinks = 0) {
+                        const Words &words = englishWords(), const DigitalSink *sinks = nullptr, int numSinks = 0,
+                        uint32_t speakerPin = 0, bool autoSpeaker = true) {
     *plan = OutputPlan {};
 
     // The main outputs, found as before: speakers, headphones, line out.
@@ -216,6 +259,42 @@ inline void planOutputs(const Codec *const *codecs, uint32_t numCodecs, uint32_t
         plan->kind[i] = kinds[i];
         for (uint32_t c = 0; c < numCodecs && !plan->valid[i]; c++) {
             plan->valid[i] = findOutputPath(codecs[c], devices[i], &plan->path[i]);
+        }
+    }
+
+    // The firmware describes no internal speaker, but a pin drives one (an all-in-one whose
+    // speakers hang on the pin it labels Headphones): named by iahda-speaker=0xNN, or by the
+    // board table above when the firmware matches an entry exactly. iahda-speaker=0 turns the
+    // table off. Any other machine is planned as before.
+    bool fromTable = false;
+    if (!speakerPin && autoSpeaker && !plan->valid[0]) {
+        speakerPin = findSpeakerFixup(codecs, numCodecs);
+        fromTable = speakerPin != 0;
+    }
+    if (speakerPin) {
+        for (uint32_t c = 0; c < numCodecs && c < kMaxCodecs; c++) {
+            const Codec *codec = codecs[c];
+            const Widget *pin = findWidget(codec, speakerPin);
+            if (!pin || pin->type != kWidgetPin || !(pin->pinCaps & kPinCapsOutput)) continue;
+            OutputPath path {};
+            if (!findPinPath(codec, pin, false, &path)) continue;
+            plan->path[0] = path;
+            plan->valid[0] = true;
+            plan->kind[0] = kKindSpeaker;
+            plan->speakerFixup = fromTable;
+            // The pin is the speaker now: headphones and line out look for another pin, and
+            // line out for another converter than the speaker's, so each one plays alone.
+            for (int i = 1; i <= 2; i++) {
+                if (!plan->valid[i] || plan->path[i].codec != codec->address || plan->path[i].pin != speakerPin) continue;
+                OutputPath other {};
+                plan->valid[i] = findOutputPathSkipping(codec, devices[i], speakerPin, &other);
+                if (plan->valid[i]) plan->path[i] = other;
+            }
+            if (plan->valid[2] && plan->path[2].codec == codec->address && plan->path[2].dac == path.dac) {
+                OutputPath apart {};
+                if (findOutputPathSkipping(codec, kPinDeviceLineOut, speakerPin, &apart, path.dac)) plan->path[2] = apart;
+            }
+            break;
         }
     }
     int baseCount = (plan->valid[0] ? 1 : 0) + (plan->valid[1] ? 1 : 0) + (plan->valid[2] ? 1 : 0);
