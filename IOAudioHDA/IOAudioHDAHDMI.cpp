@@ -44,12 +44,35 @@ int IOAudioHDAController::detectDigitalSinks(hda::DigitalSink *sinks) {
             setPowerD0(codec, pin);
             sendVerb(codec->address, pin->node, hda::kVerbSetPinControl, hda::kPinControlOut, nullptr);
             IOSleep(20);
-            if (pin->pinCaps & hda::kPinCapsTrigger) {
-                sendVerb(codec->address, pin->node, hda::kVerbExecutePinSense, 0, nullptr);
-                IOSleep(5);
-            }
             uint32_t sense = 0;
-            sendVerb(codec->address, pin->node, hda::kVerbGetPinSense, 0, &sense);
+            if (isIntelGen12DisplayCodec(codec->vendorID)) {
+                uint32_t list = 0;
+                getParameter(codec->address, pin->node, hda::kParamDeviceListLength, &list);
+                uint32_t devices = (list & 0x3F) + 1;
+                if (devices > 4) devices = 4;
+                for (uint32_t dev = 0; dev < devices; dev++) {
+                    if (devices > 1) sendVerb(codec->address, pin->node, hda::kVerbSetDeviceSelect, dev, nullptr);
+                    if (pin->pinCaps & hda::kPinCapsTrigger) {
+                        sendVerb(codec->address, pin->node, hda::kVerbExecutePinSense, 0, nullptr);
+                        IOSleep(5);
+                    }
+                    uint32_t devSense = 0;
+                    sendVerb(codec->address, pin->node, hda::kVerbGetPinSense, 0, &devSense);
+                    if (dev == 0 || (devSense & hda::kPinSensePresence)) {
+                        sense = devSense;
+                        if (devSense & hda::kPinSensePresence) break;
+                    }
+                }
+                if (devices > 1 && !(sense & hda::kPinSensePresence)) {
+                    sendVerb(codec->address, pin->node, hda::kVerbSetDeviceSelect, 0, nullptr);
+                }
+            } else {
+                if (pin->pinCaps & hda::kPinCapsTrigger) {
+                    sendVerb(codec->address, pin->node, hda::kVerbExecutePinSense, 0, nullptr);
+                    IOSleep(5);
+                }
+                sendVerb(codec->address, pin->node, hda::kVerbGetPinSense, 0, &sense);
+            }
             bool present = (sense & hda::kPinSensePresence) != 0;
             bool eldValid = (sense & hda::kPinSenseELDValid) != 0;
 
@@ -170,6 +193,17 @@ int IOAudioHDAController::detectDigitalSinks(hda::DigitalSink *sinks) {
 // widget turns the others on. That widget is not in the widget list; its node depends on the
 // generation. Bit 0 shows all pins and converters; the other bits are left as the firmware set
 // them. Done before the widgets are read. Published as IOAudioHDAIntelHDMI.
+// Intel Gen12/13+ (Tiger Lake through Raptor Lake / Meteor Lake) display audio codecs.
+// Older Intel codecs (Haswell 0x2807 through Ice Lake 0x280F) and AMD codecs are excluded
+// so their existing behaviour remains unchanged.
+bool IOAudioHDAController::isIntelGen12DisplayCodec(uint32_t vendorID) {
+    if ((vendorID >> 16) != 0x8086) return false;
+    uint32_t device = vendorID & 0xFFFF;
+    return device == 0x2812 || device == 0x2814 || device == 0x2815 || device == 0x2816 ||
+           device == 0x281A || device == 0x281B || device == 0x281C || device == 0x281D ||
+           device == 0x281F;
+}
+
 uint32_t IOAudioHDAController::intelVendorNode(uint32_t vendorID) {
     if ((vendorID >> 16) != 0x8086) return 0;
     uint32_t device = vendorID & 0xFFFF;
@@ -215,7 +249,13 @@ void IOAudioHDAController::fixIntelDisplayConnections(hda::Codec *codec, OSArray
     }
     for (uint32_t w = 0; w < codec->numWidgets; w++) {
         hda::Widget &pin = codec->widgets[w];
-        if (pin.type != hda::kWidgetPin || !(pin.caps & hda::kWidgetCapsDigital) || pin.numConnections) continue;
+        if (pin.type != hda::kWidgetPin || !(pin.caps & hda::kWidgetCapsDigital)) continue;
+        bool hasValidConn = false;
+        for (uint32_t k = 0; k < pin.numConnections; k++) {
+            if (pin.connections[k] != 0) { hasValidConn = true; break; }
+        }
+        if (hasValidConn) continue;
+        pin.numConnections = 0;
         uint32_t length = 0;
         if (!getParameter(codec->address, pin.node, hda::kParamConnListLength, &length)) continue;
         length &= 0x7F;
@@ -228,11 +268,13 @@ void IOAudioHDAController::fixIntelDisplayConnections(hda::Codec *codec, OSArray
             snprintf(item, sizeof(item), "%s0x%02x", k ? "," : "", pin.connections[k]);
             strlcat(list, item, sizeof(list));
         }
-        LOG("codec #%u pin 0x%02x: empty connection list, rebuilt as%s", codec->address, pin.node, list);
+        LOG("codec #%u pin 0x%02x: empty/zero connection list, rebuilt as%s", codec->address, pin.node, list);
         OSString *old = lines ? OSDynamicCast(OSString, lines->getObject(w)) : nullptr;
         if (old) {
             char line[256];
             strlcpy(line, old->getCStringNoCopy(), sizeof(line));
+            char *existing = strnstr(line, " conn=", sizeof(line));
+            if (existing) *existing = '\0';
             strlcat(line, list, sizeof(line));
             OSString *entry = OSString::withCString(line);
             if (entry) {
@@ -321,9 +363,16 @@ void IOAudioHDAController::setupHDMI(int index) {
 void IOAudioHDAController::setupHDMIPath(const hda::OutputPath &path, bool displayPort) {
     const hda::Codec *codec = findCodec(path.codec);
     if (!codec) return;
+    bool gen12Intel = isIntelGen12DisplayCodec(codec->vendorID);
     sendVerb(codec->address, path.dac, hda::kVerbSetCvtChanCount, 1, nullptr);   // 2 channels
-    if ((codec->vendorID >> 16) == 0x1002) setupAMDChannels(codec->address, path.dac, path.pin);
-    sendAudioInfoFrame(codec->address, path.pin, displayPort);
+    if ((codec->vendorID >> 16) == 0x1002) {
+        setupAMDChannels(codec->address, path.dac, path.pin);
+    } else if (gen12Intel) {
+        // Intel Gen12/13 display codecs require ASP channel-to-slot mapping (0x734).
+        sendVerb(codec->address, path.pin, hda::kVerbSetHDMIChanSlot, 0x00, nullptr);
+        sendVerb(codec->address, path.pin, hda::kVerbSetHDMIChanSlot, 0x11, nullptr);
+    }
+    sendAudioInfoFrame(codec->address, path.pin, displayPort, gen12Intel);
 }
 
 // AMD HDMI codecs place the channels themselves: only the first channel pair is on, the speaker
@@ -347,16 +396,18 @@ void IOAudioHDAController::setupAMDChannels(uint32_t codecAddress, uint32_t dac,
 }
 
 // Audio InfoFrame, two channels (HDMI), or the same as a DisplayPort SDP (no checksum).
-void IOAudioHDAController::sendAudioInfoFrame(uint32_t codecAddress, uint32_t pin, bool displayPort) {
-    uint8_t frame[9] = { 0x84, 0x01, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 };   // header, checksum, CC = 2 ch
-    uint32_t length = sizeof(frame);
+// Intel Gen12/13 display codecs require the full 14-byte CEA-861 InfoFrame (11-byte DP SDP);
+// older Intel and AMD codecs keep the original 9-byte / 8-byte frame.
+void IOAudioHDAController::sendAudioInfoFrame(uint32_t codecAddress, uint32_t pin, bool displayPort, bool fullLength) {
+    uint8_t frame[14] = { 0x84, 0x01, 0x0A, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0 };   // header, checksum, CC = 2 ch
+    uint32_t length = fullLength ? 14u : 9u;
     if (displayPort) {
-        const uint8_t sdp[8] = { 0x84, 0x1B, 0x44, 0x01, 0x00, 0x00, 0x00, 0x00 };
-        memcpy(frame, sdp, sizeof(sdp));
-        length = sizeof(sdp);
+        const uint8_t sdp[11] = { 0x84, 0x1B, 0x44, 0x01, 0, 0, 0, 0, 0, 0, 0 };
+        length = fullLength ? 11u : 8u;
+        memcpy(frame, sdp, length);
     } else {
         uint32_t sum = 0;
-        for (uint32_t i = 0; i < sizeof(frame); i++) sum += frame[i];
+        for (uint32_t i = 0; i < length; i++) sum += frame[i];
         frame[3] = static_cast<uint8_t>(0x100u - (sum & 0xFFu));
     }
     sendVerb(codecAddress, pin, hda::kVerbSetHDMIDipIndex, 0, nullptr);
@@ -666,6 +717,33 @@ void IOAudioHDAController::routeDisplayAudio() {
             }
         }
         const hda::Widget *pin = codec ? findWidget(codec, d.port) : nullptr;
+        if (codec && isIntelGen12DisplayCodec(codec->vendorID)) {
+            // Framebuffer audio-codec-info can advertise a stale port byte on Display 12/13; if the
+            // advertised pin has no display on d.pipe, check the other digital pins on d.pipe.
+            bool advertisedPresent = false;
+            if (pin && hda::isOutputPin(pin)) {
+                uint32_t l = 0, s = 0;
+                getParameter(codec->address, pin->node, hda::kParamDeviceListLength, &l);
+                if (((l & 0x3F) + 1) > 1 && d.pipe < ((l & 0x3F) + 1)) {
+                    sendVerb(codec->address, pin->node, hda::kVerbSetDeviceSelect, d.pipe, nullptr);
+                }
+                sendVerb(codec->address, pin->node, hda::kVerbGetPinSense, 0, &s);
+                advertisedPresent = (s & hda::kPinSensePresence) != 0;
+            }
+            if (!advertisedPresent) {
+                for (uint32_t w = 0; w < codec->numWidgets; w++) {
+                    const hda::Widget *cand = &codec->widgets[w];
+                    if (!hda::isOutputPin(cand) || hda::pinDevice(cand->config) != hda::kPinDeviceDigitalOut) continue;
+                    uint32_t l = 0, s = 0;
+                    getParameter(codec->address, cand->node, hda::kParamDeviceListLength, &l);
+                    if (((l & 0x3F) + 1) > 1 && d.pipe < ((l & 0x3F) + 1)) {
+                        sendVerb(codec->address, cand->node, hda::kVerbSetDeviceSelect, d.pipe, nullptr);
+                    }
+                    sendVerb(codec->address, cand->node, hda::kVerbGetPinSense, 0, &s);
+                    if (s & hda::kPinSensePresence) { pin = cand; break; }
+                }
+            }
+        }
         if (pin && d.displayPort && codec->address < 16 && pin->node < 32) {
             displayPortPins[codec->address] |= 1u << pin->node;
         }
@@ -761,6 +839,74 @@ void IOAudioHDAController::prepareHDMIStream(int group) {
         configurePath(path, hda::kFormat48k16Stereo, false, true);
         setupHDMIPath(path, displayPort);
         enableDigitalPin(codec, pin);
+    }
+}
+
+// Gen12/13 Intel display codecs: wake AFG, probe MST device slots to find the present pin(s),
+// and attach the stream tag only to active pin(s) so mirror converters do not compete for the
+// same stream tag. Older Intel and AMD codecs continue to use prepareHDMIStream() unchanged.
+void IOAudioHDAController::prepareIntelGen12HDMIStream(int group, uint8_t streamTag) {
+    const hda::OutputPath *paths[1 + hda::kMaxSinks] {};
+    int count = 0;
+    paths[count++] = &outputPaths[group];
+    if (group == mirrorGroup) for (int k = 0; k < numMirrors; k++) paths[count++] = &mirrorPaths[k];
+
+    uint32_t wokenAfg = 0;
+    bool pinPresent[1 + hda::kMaxSinks] {};
+    int pinDev[1 + hda::kMaxSinks] {};
+    bool anyPresent = false;
+    for (int i = 0; i < count; i++) {
+        pinDev[i] = -1;
+        const hda::OutputPath &path = *paths[i];
+        const hda::Codec *codec = findCodec(path.codec);
+        const hda::Widget *pin = codec ? findWidget(codec, path.pin) : nullptr;
+        if (!pin) continue;
+        if (!(wokenAfg & (1u << codec->address))) {
+            sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
+            IOSleep(5);
+            wokenAfg |= 1u << codec->address;
+        }
+        uint32_t vendorNode = intelVendorNode(codec->vendorID);
+        uint32_t before = 0, after = 0;
+        if (vendorNode && showIntelDisplayPins(codec->address, vendorNode, &before, &after) && before != after) {
+            LOG("HDMI: Intel display codec was reset, pins shown again (0x%08x -> 0x%08x)", before, after);
+        }
+        uint32_t devList = 0;
+        getParameter(codec->address, pin->node, hda::kParamDeviceListLength, &devList);
+        uint32_t devCount = (devList & 0x3F) + 1;
+        if (devCount > 4) devCount = 4;
+        for (uint32_t dev = 0; dev < devCount; dev++) {
+            if (devCount > 1) sendVerb(codec->address, pin->node, hda::kVerbSetDeviceSelect, dev, nullptr);
+            uint32_t s = 0;
+            sendVerb(codec->address, pin->node, hda::kVerbGetPinSense, 0, &s);
+            if (s & hda::kPinSensePresence) {
+                pinPresent[i] = true;
+                pinDev[i] = static_cast<int>(dev);
+                anyPresent = true;
+                if (s & hda::kPinSenseELDValid) break;
+            }
+        }
+    }
+
+    uint32_t payload = static_cast<uint32_t>(streamTag) << 4;
+    for (int i = 0; i < count; i++) {
+        const hda::OutputPath &path = *paths[i];
+        const hda::Codec *codec = findCodec(path.codec);
+        const hda::Widget *pin = codec ? findWidget(codec, path.pin) : nullptr;
+        if (!pin) continue;
+        if (anyPresent && !pinPresent[i]) {
+            sendVerb(codec->address, path.dac, hda::kVerbSetStreamChannel, 0, nullptr);
+            continue;
+        }
+        if (pinDev[i] >= 0) {
+            sendVerb(codec->address, pin->node, hda::kVerbSetDeviceSelect, static_cast<uint32_t>(pinDev[i]), nullptr);
+        }
+        bool displayPort = (i == 0 && outputDP[group]) || pinIsDisplayPort(path.codec, path.pin);
+        configurePath(path, hda::kFormat48k16Stereo, false, true);
+        sendVerb(codec->address, path.dac, hda::kVerbSetStreamChannel, payload, nullptr);
+        setupHDMIPath(path, displayPort);
+        enableDigitalPin(codec, pin);
+        sendVerb16(codec->address, pin->node, hda::kVerbSetAmpGainMute, 0xB000);
     }
 }
 
